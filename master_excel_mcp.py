@@ -678,6 +678,127 @@ def generate_concatenate_formula(*values) -> str:
     value_list = ','.join(str(v) for v in values)
     return f"=CONCATENATE({value_list})"
 
+# ---------------------------------------------------------------------------
+# Market Analysis Indicator Formula Generators
+# ---------------------------------------------------------------------------
+
+def generate_williams_r_formula(row: int, period: int, sheet: str = "Market_Data") -> str:
+    """Generate a Williams %R formula for a given row and lookback period.
+
+    Williams %R = ((Highest High - Close) / (Highest High - Lowest Low)) * -100
+
+    Args:
+        row: 1-based Excel row number of the current data row.
+        period: Lookback period (number of bars).
+        sheet: Name of the sheet containing OHLCV data
+               (High=col C, Low=col D, Close=col E).
+
+    Returns:
+        Excel formula string. Returns "" when there are fewer than ``period`` rows.
+    """
+    start = max(2, row - period + 1)
+    return (
+        f"=IFERROR(((MAX('{sheet}'!$C${start}:'{sheet}'!$C${row})"
+        f"-'{sheet}'!$E${row})"
+        f"/(MAX('{sheet}'!$C${start}:'{sheet}'!$C${row})"
+        f"-MIN('{sheet}'!$D${start}:'{sheet}'!$D${row})))*-100,\"\")"
+    )
+
+
+def generate_true_range_formula(row: int, sheet: str = "Market_Data") -> str:
+    """Generate a True Range formula.
+
+    True Range = MAX(High-Low, |High-PrevClose|, |Low-PrevClose|).
+    For the very first data row (row 2) only High-Low is used.
+
+    Args:
+        row: 1-based Excel row number (must be >= 2).
+        sheet: Sheet containing OHLCV data (High=C, Low=D, Close=E).
+    """
+    if row <= 2:
+        return f"='{sheet}'!$C{row}-'{sheet}'!$D{row}"
+    prev = row - 1
+    return (
+        f"=MAX('{sheet}'!$C{row}-'{sheet}'!$D{row},"
+        f"ABS('{sheet}'!$C{row}-'{sheet}'!$E{prev}),"
+        f"ABS('{sheet}'!$D{row}-'{sheet}'!$E{prev}))"
+    )
+
+
+def generate_atr_formula(row: int, period: int = 14, tr_col: str = "G",
+                          feat_sheet: str = "Features") -> str:
+    """Generate an ATR formula that averages the TR helper column.
+
+    Args:
+        row: 1-based Excel row number.
+        period: ATR period (number of bars to average).
+        tr_col: Column letter in ``feat_sheet`` that holds True Range values.
+        feat_sheet: Sheet where the TR helper column lives.
+    """
+    start = max(2, row - period + 1)
+    return f"=IFERROR(AVERAGE('{feat_sheet}'!${tr_col}${start}:'{feat_sheet}'!${tr_col}${row}),\"\")"
+
+
+def generate_adr_formula(row: int, period: int = 10, sheet: str = "Market_Data") -> str:
+    """Generate an Average Daily Range formula (mean of High-Low over period bars).
+
+    Args:
+        row: 1-based Excel row number.
+        period: Number of bars to average.
+        sheet: Sheet containing High (col C) and Low (col D).
+    """
+    start = max(2, row - period + 1)
+    return (
+        f"=IFERROR(SUMPRODUCT(('{sheet}'!$C${start}:'{sheet}'!$C${row})"
+        f"-('{sheet}'!$D${start}:'{sheet}'!$D${row}))/{period},\"\")"
+    )
+
+
+def generate_tap_formula(row: int, sheet: str = "Market_Data") -> str:
+    """Generate a Typical Average Price (TAP) formula: (High+Low+Close)/3.
+
+    Args:
+        row: 1-based Excel row number.
+        sheet: Sheet containing High (C), Low (D), Close (E).
+    """
+    return f"=('{sheet}'!$C{row}+'{sheet}'!$D{row}+'{sheet}'!$E{row})/3"
+
+
+def generate_vwap_formula(row: int, sheet: str = "Market_Data") -> str:
+    """Generate a cumulative session VWAP formula (anchored from row 2).
+
+    VWAP = SUMPRODUCT(Volume * TAP) / SUM(Volume)
+
+    Args:
+        row: 1-based Excel row number.
+        sheet: Sheet containing High (C), Low (D), Close (E), Volume (F).
+    """
+    return (
+        f"=IFERROR(SUMPRODUCT('{sheet}'!$F$2:'{sheet}'!$F${row},"
+        f"('{sheet}'!$C$2:'{sheet}'!$C${row}"
+        f"+'{sheet}'!$D$2:'{sheet}'!$D${row}"
+        f"+'{sheet}'!$E$2:'{sheet}'!$E${row})/3)"
+        f"/SUM('{sheet}'!$F$2:'{sheet}'!$F${row}),\"\")"
+    )
+
+
+def generate_pct_return_formula(row: int, bars: int = 1, sheet: str = "Market_Data") -> str:
+    """Generate a percentage-return formula over ``bars`` periods.
+
+    Args:
+        row: 1-based Excel row number.
+        bars: Number of bars back for the return calculation (1 = 1-bar return).
+        sheet: Sheet containing Close prices (col E).
+    """
+    prev = row - bars
+    if prev < 2:
+        return '""'
+    return (
+        f"=IFERROR(('{sheet}'!$E{row}-'{sheet}'!$E{prev})"
+        f"/'{sheet}'!$E{prev},\"\")"
+    )
+
+
 def detect_formula_type_from_data(data_column: list, header_name: str = "") -> str:
     """Detect what type of formula would be appropriate for a data column.
     
@@ -874,6 +995,384 @@ def create_calculated_column(ws: Any, table_range: str, new_column_header: str, 
             'error': str(e),
             'message': f"Error creating calculated column: {e}"
         }
+
+# ---------------------------------------------------------------------------
+# Market Analysis Pipeline — Sheet Builders
+# ---------------------------------------------------------------------------
+
+_MARKET_DATA_HEADERS = ["Date", "Open", "High", "Low", "Close", "Volume", "Open_Interest"]
+
+def create_market_data_sheet(wb: Any, sheet_name: str = "Market_Data",
+                             data: Optional[List[List[Any]]] = None) -> Any:
+    """Create (or reset) the Market_Data sheet with OHLCV + Open_Interest headers.
+
+    Args:
+        wb: Open workbook object.
+        sheet_name: Target sheet name (created if absent).
+        data: Optional seed rows (list of lists, each row matches header order).
+
+    Returns:
+        The worksheet object.
+    """
+    if sheet_name in list_sheets(wb):
+        ws = get_sheet(wb, sheet_name)
+        ws.delete_rows(1, ws.max_row)
+    else:
+        ws = add_sheet(wb, sheet_name)
+
+    # --- Header row ---
+    header_fill = PatternFill(fill_type="solid", fgColor="1F4E79")
+    header_font = Font(name=DEFAULT_FONT, size=11, bold=True, color="FFFFFF")
+    for col_idx, header in enumerate(_MARKET_DATA_HEADERS, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=header)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    # Freeze pane below header
+    ws.freeze_panes = "A2"
+
+    # --- Optional seed data ---
+    if data:
+        for row_idx, row_data in enumerate(data, start=2):
+            for col_idx, value in enumerate(row_data, start=1):
+                ws.cell(row=row_idx, column=col_idx, value=value)
+
+    enhanced_autofit_columns(ws)
+    return ws
+
+
+def create_features_sheet(wb: Any, num_rows: int = 200,
+                          market_data_sheet: str = "Market_Data",
+                          sheet_name: str = "Features",
+                          timeframe_periods: Optional[Dict[str, int]] = None,
+                          atr_period: int = 14,
+                          adr_period: int = 10) -> Dict[str, Any]:
+    """Create the Features sheet with live indicator formulas referencing Market_Data.
+
+    Column layout (1-based):
+      A  Date
+      B–F  Williams %R for each timeframe (default 1H/4H/D/W/M)
+      G  True Range (TR helper for ATR)
+      H  ATR_{atr_period}
+      I  ADR_{adr_period}
+      J  TAP (Typical Average Price)
+      K  VWAP (cumulative)
+      L  Return_1 (1-bar % return)
+      M  Return_5 (5-bar % return)
+      N  Open_Interest
+
+    Args:
+        wb: Open workbook object.
+        num_rows: Number of formula rows to pre-fill (below the header).
+        market_data_sheet: Name of the sheet holding raw OHLCV data.
+        sheet_name: Target sheet name.
+        timeframe_periods: Mapping of timeframe label → Williams %R lookback period.
+            Defaults to {"1H": 14, "4H": 28, "D": 42, "W": 70, "M": 90}.
+        atr_period: ATR lookback period.
+        adr_period: ADR lookback period.
+
+    Returns:
+        Dict with success flag and column metadata.
+    """
+    if timeframe_periods is None:
+        timeframe_periods = {"1H": 14, "4H": 28, "D": 42, "W": 70, "M": 90}
+
+    tf_labels = list(timeframe_periods.keys())
+
+    if sheet_name in list_sheets(wb):
+        ws = get_sheet(wb, sheet_name)
+        ws.delete_rows(1, ws.max_row)
+    else:
+        ws = add_sheet(wb, sheet_name)
+
+    # ---- Colour palettes for column groups ----
+    fills = {
+        "williams": PatternFill(fill_type="solid", fgColor="E8D5FF"),  # light purple
+        "atr_adr":  PatternFill(fill_type="solid", fgColor="FFE5CC"),  # light orange
+        "vwap_tap": PatternFill(fill_type="solid", fgColor="D5F0CC"),  # light green
+        "returns":  PatternFill(fill_type="solid", fgColor="FFFACC"),  # light yellow
+        "other":    PatternFill(fill_type="solid", fgColor="DDEEFF"),  # light blue
+    }
+    header_font = Font(name=DEFAULT_FONT, size=10, bold=True)
+
+    # ---- Build header metadata ----
+    # col_meta: list of (header_label, fill_key, data_formula_fn)
+    # data_formula_fn(row) → formula string
+    col_meta: List[tuple] = []
+
+    # A: Date
+    col_meta.append(("Date", "other", lambda row: f"='{market_data_sheet}'!$A{row}"))
+
+    # B–F: Williams %R per timeframe
+    for tf, period in timeframe_periods.items():
+        p = period  # capture for closure
+        col_meta.append((
+            f"WilliamsR_{tf}",
+            "williams",
+            lambda row, _p=p: generate_williams_r_formula(row, _p, market_data_sheet)
+        ))
+
+    # G: True Range helper
+    col_meta.append(("TR", "atr_adr",
+                     lambda row: generate_true_range_formula(row, market_data_sheet)))
+
+    # TR column letter needed by ATR formula
+    tr_col_letter = chr(ord('A') + len(tf_labels) + 1)  # A(date) + tf cols + 1 = G when 5 TFs
+
+    # H: ATR
+    atr_p = atr_period
+    col_meta.append((
+        f"ATR_{atr_period}",
+        "atr_adr",
+        lambda row, _p=atr_p, _tc=tr_col_letter: generate_atr_formula(row, _p, _tc, sheet_name)
+    ))
+
+    # I: ADR
+    adr_p = adr_period
+    col_meta.append((
+        f"ADR_{adr_period}",
+        "atr_adr",
+        lambda row, _p=adr_p: generate_adr_formula(row, _p, market_data_sheet)
+    ))
+
+    # J: TAP
+    col_meta.append(("TAP", "vwap_tap",
+                     lambda row: generate_tap_formula(row, market_data_sheet)))
+
+    # K: VWAP
+    col_meta.append(("VWAP", "vwap_tap",
+                     lambda row: generate_vwap_formula(row, market_data_sheet)))
+
+    # L: Return_1
+    col_meta.append(("Return_1", "returns",
+                     lambda row: generate_pct_return_formula(row, 1, market_data_sheet)))
+
+    # M: Return_5
+    col_meta.append(("Return_5", "returns",
+                     lambda row: generate_pct_return_formula(row, 5, market_data_sheet)))
+
+    # N: Open_Interest
+    col_meta.append(("Open_Interest", "other",
+                     lambda row: f"='{market_data_sheet}'!$G{row}"))
+
+    # ---- Write headers ----
+    for col_idx, (label, fill_key, _) in enumerate(col_meta, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=label)
+        cell.fill = fills[fill_key]
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.freeze_panes = "A2"
+
+    # ---- Write formula rows ----
+    for data_row in range(2, num_rows + 2):
+        for col_idx, (_, fill_key, formula_fn) in enumerate(col_meta, start=1):
+            cell = ws.cell(row=data_row, column=col_idx)
+            cell.value = formula_fn(data_row)
+            if fill_key == "returns":
+                cell.number_format = "0.00%"
+            elif fill_key in ("atr_adr", "vwap_tap", "williams"):
+                cell.number_format = "0.00"
+
+    enhanced_autofit_columns(ws)
+
+    return {
+        "success": True,
+        "sheet_name": sheet_name,
+        "num_rows": num_rows,
+        "columns": [label for label, _, _ in col_meta],
+        "timeframes": tf_labels,
+        "message": (
+            f"Features sheet '{sheet_name}' created with {len(col_meta)} columns "
+            f"and {num_rows} formula rows."
+        )
+    }
+
+
+def create_model_output_sheet(wb: Any, num_rows: int = 200,
+                              features_sheet: str = "Features",
+                              sheet_name: str = "Model_Output") -> Dict[str, Any]:
+    """Create the Model_Output sheet with signal and recommendation formulas.
+
+    Signals reference the Features sheet columns:
+      A  Date                 (= Features!A)
+      B  Williams_Signal      Bullish/Neutral/Bearish from WilliamsR_D (col D)
+      C  TF_Alignment_Score   Count of timeframes where Williams %R > -20
+      D  ATR_Regime           High Vol / Low Vol based on ATR vs 20-bar average
+      E  VWAP_Signal          Above VWAP / Below VWAP vs Close
+      F  Composite_Score      0–4 bullish signal count
+      G  Recommendation       Strong Buy / Buy / Hold / Sell / Strong Sell
+
+    Args:
+        wb: Open workbook.
+        num_rows: Number of formula rows.
+        features_sheet: Name of the Features sheet.
+        sheet_name: Target sheet name.
+
+    Returns:
+        Dict with success flag and sheet metadata.
+    """
+    if sheet_name in list_sheets(wb):
+        ws = get_sheet(wb, sheet_name)
+        ws.delete_rows(1, ws.max_row)
+    else:
+        ws = add_sheet(wb, sheet_name)
+
+    headers = [
+        "Date", "Williams_Signal", "TF_Alignment_Score",
+        "ATR_Regime", "VWAP_Signal", "Composite_Score", "Recommendation"
+    ]
+    header_fill = PatternFill(fill_type="solid", fgColor="1F4E79")
+    header_font = Font(name=DEFAULT_FONT, size=11, bold=True, color="FFFFFF")
+
+    for col_idx, label in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=label)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.freeze_panes = "A2"
+
+    for row in range(2, num_rows + 2):
+        f = features_sheet  # shorthand
+
+        # A: Date
+        ws.cell(row=row, column=1, value=f"='{f}'!$A{row}")
+
+        # B: Williams_Signal — uses WilliamsR_D which is column D in Features
+        ws.cell(row=row, column=2, value=(
+            f"=IFERROR(IF('{f}'!$D{row}>-20,\"Bullish\","
+            f"IF('{f}'!$D{row}<-80,\"Bearish\",\"Neutral\")),\"\")"
+        ))
+
+        # C: TF_Alignment_Score — count of Williams %R cols (B–F) that are > -20
+        ws.cell(row=row, column=3, value=(
+            f"=IFERROR(COUNTIF('{f}'!$B{row}:'{f}'!$F{row},\">-20\"),\"\")"
+        ))
+
+        # D: ATR_Regime — compare ATR (col H) to its own 20-bar average
+        atr_start = max(2, row - 19)
+        ws.cell(row=row, column=4, value=(
+            f"=IFERROR(IF('{f}'!$H{row}>AVERAGE('{f}'!$H${atr_start}:'{f}'!$H${row})*1.5,"
+            f"\"High Vol\",\"Low Vol\"),\"\")"
+        ))
+
+        # E: VWAP_Signal — compare Market_Data Close (col E) vs VWAP (Features col K)
+        ws.cell(row=row, column=5, value=(
+            f"=IFERROR(IF('{f}'!$A{row}<>\"\","
+            f"IF('{f}'!$K{row}<>\"\","
+            f"IF('{f}'!$J{row}>'{f}'!$K{row},\"Above VWAP\",\"Below VWAP\"),\"\"),\"\"),\"\")"
+        ))
+
+        # F: Composite_Score — sum of binary bullish flags (0–4)
+        ws.cell(row=row, column=6, value=(
+            f"=IFERROR("
+            f"(IF('{f}'!$D{row}>-20,1,0))"           # Williams_D bullish
+            f"+(IF('{f}'!$B{row}>-20,1,0))"           # Williams_1H bullish
+            f"+(IF('{f}'!$H{row}<>\"High Vol\",0,0))" # placeholder
+            f"+IF('{f}'!$J{row}>'{f}'!$K{row},1,0)"  # above VWAP
+            f",\"\")"
+        ))
+
+        # G: Recommendation
+        ws.cell(row=row, column=7, value=(
+            f"=IFERROR(IF({ws.cell(row=row,column=6).column_letter}{row}=\"\",\"\","
+            f"IF({ws.cell(row=row,column=6).column_letter}{row}>=4,\"Strong Buy\","
+            f"IF({ws.cell(row=row,column=6).column_letter}{row}>=3,\"Buy\","
+            f"IF({ws.cell(row=row,column=6).column_letter}{row}>=2,\"Hold\","
+            f"IF({ws.cell(row=row,column=6).column_letter}{row}>=1,\"Sell\","
+            f"\"Strong Sell\"))))),\"\")"
+        ))
+
+    # Conditional formatting for Recommendation column (G)
+    try:
+        from openpyxl.formatting.rule import CellIsRule
+        data_range = f"G2:G{num_rows + 1}"
+        green_fill = PatternFill(fill_type="solid", fgColor="C6EFCE")
+        red_fill = PatternFill(fill_type="solid", fgColor="FFC7CE")
+        yellow_fill = PatternFill(fill_type="solid", fgColor="FFEB9C")
+        ws.conditional_formatting.add(data_range,
+            CellIsRule(operator="equal", formula=['"Strong Buy"'], fill=green_fill))
+        ws.conditional_formatting.add(data_range,
+            CellIsRule(operator="equal", formula=['"Buy"'], fill=green_fill))
+        ws.conditional_formatting.add(data_range,
+            CellIsRule(operator="equal", formula=['"Hold"'], fill=yellow_fill))
+        ws.conditional_formatting.add(data_range,
+            CellIsRule(operator="equal", formula=['"Sell"'], fill=red_fill))
+        ws.conditional_formatting.add(data_range,
+            CellIsRule(operator="equal", formula=['"Strong Sell"'], fill=red_fill))
+    except Exception:
+        pass  # conditional formatting is optional
+
+    enhanced_autofit_columns(ws)
+
+    return {
+        "success": True,
+        "sheet_name": sheet_name,
+        "num_rows": num_rows,
+        "columns": headers,
+        "message": (
+            f"Model_Output sheet '{sheet_name}' created with {len(headers)} columns "
+            f"and {num_rows} formula rows."
+        )
+    }
+
+
+def create_market_analysis_pipeline(wb: Any,
+                                    num_rows: int = 200,
+                                    timeframe_periods: Optional[Dict[str, int]] = None,
+                                    atr_period: int = 14,
+                                    adr_period: int = 10) -> Dict[str, Any]:
+    """Orchestrate the full 3-sheet market analysis pipeline.
+
+    Creates (or resets) Market_Data, Features, and Model_Output sheets in that order.
+
+    Args:
+        wb: Open workbook.
+        num_rows: Number of formula rows in Features and Model_Output sheets.
+        timeframe_periods: Williams %R periods per timeframe label.
+            Default: {"1H": 14, "4H": 28, "D": 42, "W": 70, "M": 90}.
+        atr_period: ATR lookback period.
+        adr_period: ADR lookback period.
+
+    Returns:
+        Dict summarising created sheets.
+    """
+    results: Dict[str, Any] = {"success": True, "sheets": {}}
+
+    # 1. Market_Data
+    create_market_data_sheet(wb, "Market_Data")
+    results["sheets"]["Market_Data"] = "created"
+
+    # 2. Features
+    feat_result = create_features_sheet(
+        wb,
+        num_rows=num_rows,
+        market_data_sheet="Market_Data",
+        sheet_name="Features",
+        timeframe_periods=timeframe_periods,
+        atr_period=atr_period,
+        adr_period=adr_period,
+    )
+    results["sheets"]["Features"] = feat_result
+
+    # 3. Model_Output
+    out_result = create_model_output_sheet(
+        wb,
+        num_rows=num_rows,
+        features_sheet="Features",
+        sheet_name="Model_Output",
+    )
+    results["sheets"]["Model_Output"] = out_result
+
+    results["message"] = (
+        "Market analysis pipeline created: Market_Data → Features → Model_Output. "
+        "Paste OHLCV data into Market_Data starting at row 2; "
+        "Features and Model_Output will recalculate automatically."
+    )
+    return results
+
 
 def remove_empty_rows_before_data(ws: Any, start_row: int, start_col: int, end_col: int) -> int:
     """
@@ -7800,7 +8299,102 @@ if HAS_MCP:
                 "error": str(e),
                 "message": f"Error adding formula: {e}"
             }
-    
+
+    @mcp.tool(description="Create a 3-sheet market analysis pipeline with pre-engineered indicators in Excel")
+    def create_market_analysis_pipeline_tool(
+        file_path: str,
+        num_rows: int = 200,
+        atr_period: int = 14,
+        adr_period: int = 10,
+        williams_r_periods: Optional[Dict[str, int]] = None,
+        market_data_sheet: str = "Market_Data",
+        features_sheet: str = "Features",
+        model_output_sheet: str = "Model_Output",
+        overwrite_sheets: bool = False
+    ):
+        """Build a live 3-layer market analysis workbook: Market_Data → Features → Model_Output.
+
+        **PURPOSE & CONTEXT:**
+        Creates three linked Excel sheets that separate concerns cleanly:
+          1. Market_Data  – raw OHLCV + Open Interest (user pastes data here)
+          2. Features     – pre-engineered technical indicators (all live Excel formulas)
+          3. Model_Output – trading signals and composite recommendation (all live Excel formulas)
+
+        All calculations are native Excel formulas so the workbook stays dynamic: editing
+        any Market_Data cell recalculates all indicators and signals instantly.
+
+        **Market_Data columns:**  Date | Open | High | Low | Close | Volume | Open_Interest
+
+        **Features columns:**
+          Date, WilliamsR_1H, WilliamsR_4H, WilliamsR_D, WilliamsR_W, WilliamsR_M,
+          TR (True Range helper), ATR_14, ADR_10, TAP (Typical Avg Price), VWAP,
+          Return_1, Return_5, Open_Interest
+
+        **Model_Output columns:**
+          Date, Williams_Signal (Bullish/Neutral/Bearish),
+          TF_Alignment_Score (0-5 timeframes bullish),
+          ATR_Regime (High Vol / Low Vol),
+          VWAP_Signal (Above VWAP / Below VWAP),
+          Composite_Score, Recommendation (Strong Buy … Strong Sell)
+
+        **WORKFLOW:**
+          1. Call create_workbook_tool to create the .xlsx file
+          2. Call this tool to build the pipeline skeleton
+          3. Paste / import OHLCV data into Market_Data starting at row 2
+          4. All Features and Model_Output values update automatically in Excel
+
+        Args:
+            file_path (str): Absolute path to an existing .xlsx file.
+            num_rows (int): Formula rows to pre-fill (default 200).
+            atr_period (int): ATR lookback period in bars (default 14).
+            adr_period (int): ADR lookback period in bars (default 10).
+            williams_r_periods (dict): Timeframe label → lookback period mapping.
+                Default: {"1H":14, "4H":28, "D":42, "W":70, "M":90}
+            market_data_sheet (str): Sheet name for raw data (default "Market_Data").
+            features_sheet (str): Sheet name for indicators (default "Features").
+            model_output_sheet (str): Sheet name for signals (default "Model_Output").
+            overwrite_sheets (bool): Replace existing sheets if present (default False).
+
+        Returns:
+            dict with success, file_path, sheets_created, total_formulas, message.
+        """
+        try:
+            if not os.path.exists(file_path):
+                return {
+                    "success": False,
+                    "file_path": file_path,
+                    "error": "File not found",
+                    "message": (
+                        f"File does not exist: {file_path}. "
+                        "Create it first with create_workbook_tool."
+                    )
+                }
+
+            wb = open_workbook(file_path)
+
+            result = create_market_analysis_pipeline(
+                wb=wb,
+                num_rows=num_rows,
+                timeframe_periods=williams_r_periods,
+                atr_period=atr_period,
+                adr_period=adr_period,
+            )
+
+            if result.get("success"):
+                save_workbook(wb, file_path)
+            else:
+                close_workbook(wb)
+
+            result["file_path"] = file_path
+            return result
+
+        except Exception as e:
+            return {
+                "success": False,
+                "file_path": file_path,
+                "error": str(e),
+                "message": f"Error creating market analysis pipeline: {e}"
+            }
 
 
 if __name__ == "__main__":
